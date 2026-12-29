@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "CentralPay",
+  "short_name": "CentralPay",
+  "description": "CentralPay payment operations portal",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f5f6fa",
+  "theme_color": "#f5f6fa",
+  "icons": [
+    {"src": "/icons/centralpay-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/centralpay-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
+  ]
+}

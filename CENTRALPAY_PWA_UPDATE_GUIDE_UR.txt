@@ -1,0 +1,38 @@
+CENTRALPAY MOBILE PWA UPDATE — ROMAN URDU GUIDE
+
+IS UPDATE MEIN KYA HAI
+- CentralPay ka mobile-friendly installable web app (PWA) mode.
+- Wohi existing FastAPI portal, API, database aur login use hotay hain.
+- PWA ke liye Android Studio, JDK, Gradle ya APK ki zaroorat nahi.
+- PWA access ke liye device pairing code nahi chahiye.
+- Mobile Access page add kiya gaya hai.
+- Device Registry aur Transaction Matching ke Android-only menu items PWA navigation se hide hain; purane backend routes aur database records delete nahi kiye gaye.
+
+UPDATE LAGANE KA SAFE TAREEQA
+1. Purana CentralPay server window mein Ctrl+C dabakar server stop karein.
+2. Apne current CentralPay folder ki poori backup copy bana lein.
+3. Is ZIP ko ek naye folder mein extract karein, misal: CentralPay_PWA_Update.
+4. Purane CentralPay folder se ye files naye folder mein copy karein:
+   - payment_platform.db
+   - .fernet_key
+   - app/uploads/ ke andar uploaded files (agar hon)
+5. Naye folder mein server.bat run karein.
+6. Laptop par http://127.0.0.1:8000 kholein.
+7. Phone aur laptop same Wi-Fi/hotspot par hon. Server window mein dikhaya gaya LAN URL phone ke Chrome mein kholein.
+8. Wohi existing login ID, password aur authenticator use karein.
+9. Portal ke Mobile Access page se install status aur browser guidance dekhein.
+
+IMPORTANT HTTPS LIMITATION
+Full PWA installation aur service-worker support ke liye HTTPS chahiye. Local development ke liye localhost/127.0.0.1 allowed hain. Phone se laptop ka normal LAN HTTP address (misal http://192.168.x.x:8000) website khol dega, lekin full PWA features/install prompt guarantee nahi hotay. Chrome basic Add to Home screen shortcut de sakta hai. Full PWA ke liye portal ko valid HTTPS origin par deploy karna hoga.
+
+SMS AUR PAIRING
+- PWA phone ke SMS inbox ko read nahi kar sakta aur bank SMS ko background mein monitor nahi karta.
+- PWA portal use karne ke liye pairing code ki zaroorat nahi.
+- Customer apne payment page par transaction reference submit kar sakta hai; staff existing Orders/Reviews mein usay dekh kar manual review karein.
+- Purane Android companion ke backend routes/tables compatibility ke liye rehne diye gaye hain. Is PWA update mein unka use nahi hota.
+
+PAYMENT SAFETY
+SMS, notification, screenshot ya typed reference akela payment receipt ka proof nahi hai. Payment verify karne se pehle receiving bank/wallet ke actual transaction record mein credit check karein. Is update mein automatic payment approval nahi hai.
+
+OFFLINE
+Service worker sirf static UI shell cache karta hai. Login/session, API responses, uploads aur payment/transaction data cache nahi hota. Live data ke liye server aur network connection zaroori hain.
