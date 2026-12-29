@@ -1,0 +1,32 @@
+CENTRALPAY 0.6.0 — UPDATE GUIDE (ROMAN URDU)
+
+IS UPDATE MEIN KYA HAI
+- Profile icon ke andar Change password aur Log out.
+- Mobile header mein Search aur Refresh alag; Refresh success toast nahi dikhata.
+- Sidebar collapse button logo ke neeche proper position par.
+- Orders, Payment Links, Transactions, Reviews, Agent Balances aur Activity Logs mein ek Date aur ek Time filter.
+- Naye orders mein sirf Online method. COD nayi payment requests mein allowed nahi. Purane COD records delete nahi hue; legacy label ke sath preserve hain.
+- Payment Accounts mein free-text Bank / Wallet Name, Account Holder Name, Account Number, optional IBAN, instructions, optional QR, Enabled aur Make Default.
+- Custom bank/wallet names checkout par bhi select ho sakte hain.
+- Orders ke liye Deleted Orders / Recycle Bin; delete soft-delete hai aur Restore available hai. Mobile Access se visible Important Limitations panel hata diya gaya hai; PWA ki SMS inbox access limitation phir bhi wahi hai.
+- Agent Balances mein order ko Recycle Bin bhejne par uska ledger record archive list mein chala jata hai. Ledger entry database se delete nahi hoti aur verified balance kam nahi hota. Restore karne par active list mein wapas aati hai.
+- Activity Logs ka Clear action logs ko archive karta hai; permanent delete nahi karta. View archived se records wapas dekhe ja sakte hain.
+- Orders, Transactions, Reviews, Deleted Orders, Agent Ledger aur Activity Logs ke Excel-compatible CSV exports.
+
+PASSWORD SECURITY
+Password minimum 10 characters hi rahega. Sirf 2 characters ka password asani se guess/brute-force ho sakta hai. Website ka URL kisi ko na batana usay private access control nahi banata.
+
+LIVE RENDER UPDATE SE PEHLE — BOHAT ZAROORI
+1. Apne maujooda Render service aur persistent disk ka backup bana lo. Database file payment_platform.db aur uploads ka backup important hai.
+2. Render ke Environment mein maujooda APP_ENCRYPTION_KEY, APP_SECRET aur DATABASE_URL ko bilkul na badlo. Khas taur par APP_ENCRYPTION_KEY replace/regenerate mat karna. Existing encrypted TOTP/API secrets warna decrypt nahi honge.
+3. Is ZIP ke source files ko usi existing private Git repository ke project root mein update karo, phir commit/push karo. Existing Render service ka deploy trigger hone do.
+4. Naya Render service ya naya Blueprint bana kar migrate mat karna; is se nayi khaali disk/database create ho sakti hai aur purana data alag reh sakta hai.
+5. Existing persistent disk mount, DATABASE_URL, UPLOAD_DIR aur environment values ko preserve karo. Is ZIP mein live database, .env ya .fernet_key shamil nahi. PWA service worker cache version update hota hai; redeploy ke baad app ko close karke dobara open/reload karo.
+6. Deploy ke baad https://YOUR-EXISTING-RENDER-DOMAIN/api/health check karo. Dummy/test data ke sath profile menu, filters, CSV download, Recycle Bin, Restore aur Activity Log archive test karo.
+
+IMPORTANT
+- ZIP automatically live Render website ko update nahi karti. Repository update/push ke baad Render redeploy zaroori hai.
+- Pehle backup; phir deploy. Live data ke sath directly experiment na karo.
+- CSV files Excel mein khul jati hain. Ye native .xlsx workbook nahi hain.
+- CentralPay is build mein payment processor nahi hai. Provider API/webhook automatic verification enabled nahi hai. SMS/notification ya customer-supplied reference payment ka proof nahi; actual receiving account independently verify karna hota hai.
+- This is an MVP build, not an independently audited production financial system. Public real-money operations se pehle qualified security review, provider approval, backups, retention aur compliance review zaroori hain.

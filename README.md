@@ -1,6 +1,6 @@
 # CentralPay — Payment Operations Platform
 
-CentralPay is a local-first payment operations application built with FastAPI, SQLAlchemy, SQLite and a responsive browser interface. This upgrade adds portfolio-level Admin assignment, multi-currency reporting, stricter account sessions, payment-record pagination, transaction matching, and an Android notification companion source project.
+CentralPay is a local-first payment operations application built with FastAPI, SQLAlchemy, SQLite and a responsive browser interface. This upgrade adds portfolio-level Admin assignment, multi-currency reporting, stricter account sessions, payment-record pagination, an Android SMS inbox companion source project, and a searchable transaction ID registry.
 
 > **Payment boundary:** This application manages payment orders, receiving instructions, transaction references and manual verification. It is not itself a bank, wallet, payment processor or licensed payment service provider. Live JazzCash/Easypaisa/bank transactions, provider-authenticated dynamic QR generation and automatic payment confirmation are not connected in this build. Do not use the application as a public payment processor or expose the local server to the internet.
 
@@ -100,11 +100,11 @@ No provider merchant account, official API documentation or credentials have bee
 
 ### Android notification companion
 
-The update bundle contains a separate Android Studio source project at `CentralPay_Android_Companion/`. It is intentionally implemented using Android Notification Access rather than `READ_SMS` / `RECEIVE_SMS`. The phone owner must enable Notification Access in Android Settings. The app compares notification titles against the Super Admin allowlist, parses only clearly incoming-credit notifications that contain a labelled transaction reference and amount, and forwards only those extracted fields. Raw notification text, OTPs and unrelated notifications are not uploaded. It does not modify messages or access banking credentials.
+The update bundle contains a separate Android Studio source project at `CentralPay_Android_Companion/`. Version 0.2.0 requests `READ_SMS` for owner-initiated scanning of the existing inbox and `RECEIVE_SMS` for incoming-message capture. It scans only sender IDs / short codes approved by the Super Admin. SMS parsing happens on the phone. The server receives only sender, time, scan status, a one-way fingerprint, and any parsed transaction ID / amount; the full message body and OTPs are not uploaded. The app does not send or delete messages and does not access contacts or banking credentials.
 
-This is source code, not a prebuilt APK. Building an APK requires Android Studio / Android SDK on a development machine. Android may hide notification content on the lock screen; when details are hidden, no parser can recover them. Force-stopping the app, revoking Notification Access, disabled notifications, vendor battery restrictions or loss of network can also interrupt delivery.
+The source project is not a prebuilt APK. Building requires Android Studio and Android SDK. Android's SMS permissions are sensitive and hard-restricted; depending on Android version and installer, the OS may refuse to grant them. If `READ_SMS` is not granted, inbox scanning cannot run. If only `RECEIVE_SMS` is unavailable, manual inbox sync can still work but live capture of new messages cannot. Google Play restricts these permissions to qualifying default SMS / Assistant handlers or approved exceptions; this companion is not a full SMS client, so Play Store distribution is not assumed.
 
-A detected notification is always stored as `MATCH_CANDIDATE`, `UNMATCHED` or `MISMATCH`; it never marks an order verified and never credits an agent. SMS sender text can be spoofed. Use the actual account transaction history or an authenticated provider confirmation before approving a payment.
+The portal now records scan outcomes such as `PARSED`, `NO_REFERENCE`, `NO_AMOUNT`, `NEEDS_DIRECTION_CHECK` and `IGNORED_NOT_CREDIT`, so approved-sender messages are visible even when the parser does not recognize a transaction ID. Open **Mobile Registry** to pair the phone and configure approved senders; open **Transaction IDs** to view, filter and export scan records. A detected transaction is still unverified evidence: it never marks an order verified or credits an agent. Confirm the actual receiving-account credit or use an authenticated provider integration.
 
 ### Third-party money collection and settlement
 
@@ -119,24 +119,24 @@ Agent balances in this application are internal accounting totals, not withdrawa
 
 ## Transaction matching and duplicate reference protection
 
-The new **Transaction Matching** workspace is Super Admin-only. It shows Android notification events, sender IDs, amounts, references, device names and match outcomes. A candidate means only that the reference, amount, currency and configured provider match a customer-submitted order; it is not proof of money received.
+The new **Transaction IDs** workspace is Super Admin-only. It shows scan records from approved SMS senders, including successfully parsed transaction references and messages where a reference or amount could not be extracted. The list can be filtered by provider and SMS sender, searched and exported as CSV. A parsed reference is only an unverified candidate; it is not proof of money received.
 
-The **Emergency match** action is also Super Admin-only. It requires the Order ID, the transaction reference, the exact amount/currency/provider, the receiving account note, a reconciliation note and an explicit confirmation that the credit is visible in the actual receiving-account transaction history. It then verifies the order and creates at most one agent ledger credit. It does not create a fictional bank transaction; enter only a reference visible in the account history.
+The Super Admin-only emergency reconciliation API remains available for cases where the actual receiving-account credit has been independently checked. It requires the Order ID, transaction reference, exact amount/currency/provider, receiving-account note, reconciliation note and explicit confirmation. It then verifies the order and creates at most one agent ledger credit. It does not create a bank transaction; only record a reference visible in the actual account history.
 
 Customer transaction references are normalized (case and punctuation-insensitive) and globally reserved in a unique database table. Submitting the same reference on another order returns `409 Transaction ID already used`. A database unique constraint makes the reservation race-safe. Existing legacy references are backfilled at startup where possible.
 
-## Pairing the Android companion
+## Pairing the Android SMS companion
 
-1. Start CentralPay on the laptop and note the LAN URL printed by `server.bat`.
-2. Sign in as Super Admin and open **Device Registry**.
-3. Add the exact sender title that appears in the Android Messaging notification (for example a shortcode or the displayed sender name), and choose its provider category.
-4. Select **Pair device**, name the phone and copy the one-time pairing code (valid for 10 minutes).
-5. Open the `CentralPay_Android_Companion` project in Android Studio, build a debug APK, and install it on your owner-controlled device.
-6. Open the app, enter the laptop LAN URL and pairing code, then connect.
-7. Tap **Enable notification access** and explicitly enable CentralPay Companion in Android Settings. Return to the app and synchronize the sender list.
-8. Keep the phone and laptop on the same Wi-Fi / hotspot. For a local HTTP URL, Android cleartext traffic is enabled in this development build only.
+1. Sign in as Super Admin and open **Mobile Registry**.
+2. Add the exact sender name / short code shown on the bank or wallet SMS and select its provider.
+3. Click **Connect phone** and copy the one-time pairing code (valid for 10 minutes).
+4. Build and install the Android Studio project in `CentralPay_Android_Companion/`.
+5. On the phone, enter the CentralPay HTTPS address (Render) or local laptop LAN URL, phone name and pairing code. Tap **1. Connect phone**.
+6. Tap **2. Allow SMS access** and grant the permissions Android makes available.
+7. Tap **3. Sync inbox now** to scan previously received SMS from approved senders. If `RECEIVE_SMS` is granted, new approved-sender messages are captured as they arrive.
+8. Open **Transaction IDs** in the portal to see scan results. Use provider / sender filters or export the CSV.
 
-The app uses Notification Access, not direct SMS database access. Android `RECEIVE_SMS` is a hard-restricted permission and Google Play has strict requirements for SMS permission usage; disabling Play Protect does not make those permissions available. Do not disable device security. Notification access only exposes the notification content Android chooses to display, so lock-screen privacy settings can redact it.
+The app does not transmit the raw SMS body. It stores only approved-sender scan metadata and any parsed transaction ID / amount. If Android denies restricted SMS permissions, the feature cannot read the inbox; the app does not bypass the OS restriction. Use the actual account history to confirm funds before approving an order.
 
 ## Before any public or production deployment
 

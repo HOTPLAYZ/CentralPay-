@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import hmac
 import io
@@ -11,6 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 import qrcode
@@ -22,7 +24,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import (create_engine, String, Integer, Boolean, DateTime, ForeignKey,
-                        Numeric, Text, select, func, desc, or_, inspect as sa_inspect, text, UniqueConstraint)
+                        Numeric, Text, select, func, desc, or_, extract, inspect as sa_inspect, text, UniqueConstraint)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
 
@@ -49,6 +51,7 @@ if not FERNET_KEY:
             pass
 fernet = Fernet(FERNET_KEY.encode())
 password_hasher = PasswordHasher()
+PAKISTAN_TZ = ZoneInfo("Asia/Karachi")
 
 engine_kwargs = {"connect_args": {"check_same_thread": False}} if DB_URL.startswith("sqlite") else {}
 engine = create_engine(DB_URL, future=True, **engine_kwargs)
@@ -57,6 +60,32 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def apply_pakistan_date_time_filter(query, column, created_date: Optional[str] = None,
+                                    created_time: Optional[str] = None):
+    """Apply date/time inputs in Pakistan local time to UTC-naive DB timestamps."""
+    try:
+        selected_time = datetime.strptime(created_time, "%H:%M").time() if created_time else None
+        if created_date:
+            selected_day = datetime.fromisoformat(created_date).date()
+            local_start = datetime.combine(selected_day, selected_time or datetime.min.time(), tzinfo=PAKISTAN_TZ)
+            utc_start = local_start.astimezone(timezone.utc).replace(tzinfo=None)
+            if selected_time:
+                utc_end = utc_start + timedelta(minutes=1)
+            else:
+                local_end = datetime.combine(selected_day + timedelta(days=1), datetime.min.time(), tzinfo=PAKISTAN_TZ)
+                utc_end = local_end.astimezone(timezone.utc).replace(tzinfo=None)
+            return query.where(column >= utc_start, column < utc_end)
+        if selected_time:
+            # Without a date, match that local wall-clock minute on any day.
+            anchor = datetime.combine(datetime(2020, 1, 1).date(), selected_time, tzinfo=PAKISTAN_TZ)
+            utc_anchor = anchor.astimezone(timezone.utc)
+            query = query.where(extract("hour", column) == utc_anchor.hour,
+                                extract("minute", column) == utc_anchor.minute)
+        return query
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Invalid date or time filter.")
 
 
 class Base(DeclarativeBase):
@@ -175,6 +204,8 @@ class PaymentOrder(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     payment_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    deleted_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
 class LedgerEntry(Base):
@@ -186,6 +217,7 @@ class LedgerEntry(Base):
     entry_type: Mapped[str] = mapped_column(String(20), default="CREDIT")
     reason: Mapped[str] = mapped_column(String(255), default="Verified payment")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
 
 class ActivityLog(Base):
@@ -199,6 +231,7 @@ class ActivityLog(Base):
     ip_address: Mapped[str] = mapped_column(String(80), default="")
     details: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
 
 class TransactionReferenceClaim(Base):
@@ -261,6 +294,28 @@ class SmsDetectedEvent(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class SmsScanRecord(Base):
+    """Minimal audit record for allowlisted SMS messages scanned on the owner device.
+
+    The SMS body is deliberately never received or stored by the server.
+    """
+    __tablename__ = "sms_scan_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[int] = mapped_column(ForeignKey("android_devices.id"), index=True)
+    sender_id: Mapped[str] = mapped_column(String(80), index=True)
+    provider_type: Mapped[str] = mapped_column(String(40), default="OTHER", index=True)
+    message_timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    message_fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    parse_status: Mapped[str] = mapped_column(String(32), index=True)
+    transaction_reference: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2), nullable=True)
+    currency: Mapped[str] = mapped_column(String(3), default="PKR")
+    source_type: Mapped[str] = mapped_column(String(24), default="INBOX")
+    source_package: Mapped[str] = mapped_column(String(180), default="")
+    detected_event_id: Mapped[Optional[int]] = mapped_column(ForeignKey("sms_detected_events.id"), nullable=True, index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
 class EmergencyTransaction(Base):
     __tablename__ = "emergency_transactions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -291,6 +346,16 @@ with engine.begin() as _conn:
         _conn.execute(text("ALTER TABLE payment_orders ADD COLUMN payment_started_at DATETIME"))
         # Legacy orders that already captured a mobile number had already started their timer.
         _conn.execute(text("UPDATE payment_orders SET payment_started_at = created_at WHERE customer_mobile IS NOT NULL AND customer_mobile != ''"))
+    if "deleted_at" not in _columns:
+        _conn.execute(text("ALTER TABLE payment_orders ADD COLUMN deleted_at DATETIME"))
+    if "deleted_by" not in _columns:
+        _conn.execute(text("ALTER TABLE payment_orders ADD COLUMN deleted_by INTEGER"))
+    _activity_columns = {c["name"] for c in sa_inspect(engine).get_columns("activity_logs")}
+    if "archived" not in _activity_columns:
+        _conn.execute(text("ALTER TABLE activity_logs ADD COLUMN archived BOOLEAN NOT NULL DEFAULT 0"))
+    _ledger_columns = {c["name"] for c in sa_inspect(engine).get_columns("agent_ledger")}
+    if "archived" not in _ledger_columns:
+        _conn.execute(text("ALTER TABLE agent_ledger ADD COLUMN archived BOOLEAN NOT NULL DEFAULT 0"))
     _user_columns = {c["name"] for c in sa_inspect(engine).get_columns("users")}
     if "deleted" not in _user_columns:
         _conn.execute(text("ALTER TABLE users ADD COLUMN deleted BOOLEAN NOT NULL DEFAULT 0"))
@@ -467,7 +532,7 @@ with SessionLocal() as seed_db:
     seed_db.commit()
 
 
-app = FastAPI(title="CentralPay Management Platform", version="0.5.0")
+app = FastAPI(title="CentralPay Management Platform", version="0.6.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
@@ -544,9 +609,9 @@ class WebsiteIn(BaseModel):
 
 
 class PaymentAccountIn(BaseModel):
-    provider_type: str
-    account_title: str = Field(min_length=2, max_length=120)
-    provider_name: str = Field(default="", max_length=120)
+    provider_type: str = Field(default="CUSTOM", max_length=40)
+    account_title: str = Field(default="Receiving account", min_length=2, max_length=120)
+    provider_name: str = Field(min_length=2, max_length=120)
     account_holder: str = Field(default="", max_length=120)
     account_number: str = Field(default="", max_length=120)
     iban: str = Field(default="", max_length=120)
@@ -583,6 +648,22 @@ class DeviceEventIn(BaseModel):
     source_package: str = Field(default="", max_length=180)
 
 
+class SmsScanRecordIn(BaseModel):
+    sender_id: str = Field(min_length=2, max_length=80)
+    parse_status: str = Field(min_length=3, max_length=32)
+    message_fingerprint: str = Field(min_length=32, max_length=64)
+    message_timestamp: Optional[str] = None
+    transaction_reference: Optional[str] = Field(default=None, max_length=120)
+    amount: Optional[Decimal] = None
+    currency: str = Field(default="PKR", min_length=3, max_length=3)
+    source_type: str = Field(default="INBOX", max_length=24)
+    source_package: str = Field(default="", max_length=180)
+
+
+class SmsScanBatchIn(BaseModel):
+    records: list[SmsScanRecordIn] = Field(min_length=1, max_length=100)
+
+
 class AllowedSenderIn(BaseModel):
     sender_id: str = Field(min_length=2, max_length=80)
     provider_type: str = Field(default="OTHER", max_length=40)
@@ -597,6 +678,17 @@ class EmergencyMatchIn(BaseModel):
     receiving_account_note: str = Field(default="", max_length=180)
     confirmation_note: str = Field(min_length=10, max_length=1000)
     confirmed_received: bool = False
+
+
+def normalize_provider_type(raw_type: str, display_name: str) -> str:
+    raw = (raw_type or "CUSTOM").strip().upper()
+    if raw in PAYMENT_PROVIDERS and raw != "OTHER":
+        return raw
+    label = (display_name or "").strip()
+    if len(label) < 2:
+        raise HTTPException(400, "Enter a bank or wallet name.")
+    slug = "".join(ch for ch in label.upper() if ch.isalnum())[:30]
+    return "CUSTOM_" + (slug or "METHOD")
 
 
 PAYMENT_PROVIDERS = {
@@ -695,7 +787,8 @@ def order_payload(order: PaymentOrder, include_token: bool = False) -> dict:
         "created_at": order.created_at.isoformat() + "Z",
         "payment_started_at": order.payment_started_at.isoformat() + "Z" if order.payment_started_at else None,
         "expires_at": order.expires_at.isoformat() + "Z" if order.payment_started_at else None,
-        "updated_at": order.updated_at.isoformat() + "Z"
+        "updated_at": order.updated_at.isoformat() + "Z",
+        "deleted_at": order.deleted_at.isoformat() + "Z" if order.deleted_at else None
     }
     if include_token:
         result["payment_url"] = f"/pay/{order.token}"
@@ -744,7 +837,7 @@ def setting_payload(s: PaymentSettings) -> dict:
 
 def account_payload(account: PaymentAccount, include_qr: bool = True) -> dict:
     return {"id": account.id, "provider_type": account.provider_type,
-            "provider_label": PAYMENT_PROVIDERS.get(account.provider_type, account.provider_type),
+            "provider_label": account.provider_name or PAYMENT_PROVIDERS.get(account.provider_type, account.provider_type),
             "account_title": account.account_title, "provider_name": account.provider_name,
             "account_holder": account.account_holder, "account_number": account.account_number,
             "iban": account.iban, "branch_code": account.branch_code,
@@ -757,7 +850,7 @@ def account_payload(account: PaymentAccount, include_qr: bool = True) -> dict:
 
 def account_snapshot(account: PaymentAccount) -> dict:
     return {"account_id": account.id, "provider_type": account.provider_type,
-            "method_name": PAYMENT_PROVIDERS.get(account.provider_type, account.provider_type),
+            "method_name": account.provider_name or PAYMENT_PROVIDERS.get(account.provider_type, account.provider_type),
             "account_title": account.account_title, "provider_name": account.provider_name,
             "account_holder": account.account_holder, "account_number": account.account_number,
             "iban": account.iban, "branch_code": account.branch_code,
@@ -917,7 +1010,7 @@ def dashboard(admin_id: Optional[int] = None, user: User = Depends(require_roles
         expire_order_if_needed(order, db)
     statuses = {st: [o for o in orders if o.status == st] for st in ["AWAITING_PAYMENT", "PENDING_VERIFICATION", "UNDER_REVIEW", "VERIFIED", "REJECTED", "EXPIRED", "COD_PLACED"]}
     as_pkr = lambda rows: sum(((o.amount * Decimal(str(o.pkr_rate_snapshot or 1))).quantize(Decimal("0.01")) for o in rows), Decimal("0.00"))
-    recent = sorted(orders, key=lambda x: x.created_at, reverse=True)[:10]
+    recent = sorted([o for o in orders if o.deleted_at is None], key=lambda x: x.created_at, reverse=True)[:10]
     admin_users = []
     if user.role == "SUPER_ADMIN":
         admin_users = [{"id": u.id, "display_name": u.display_name, "login_id": u.login_id}
@@ -935,11 +1028,15 @@ def dashboard(admin_id: Optional[int] = None, user: User = Depends(require_roles
 
 @app.get("/api/orders")
 def list_orders(from_date: Optional[str] = None, to_date: Optional[str] = None,
+               created_date: Optional[str] = None, created_time: Optional[str] = None, deleted: bool = False,
                website_id: Optional[int] = None, admin_id: Optional[int] = None,
                search: Optional[str] = None, status: Optional[str] = None, method: Optional[str] = None,
                transaction_only: bool = False, review_queue: bool = False, page: int = 1, page_size: int = 10,
                user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN", "AGENT")), db: Session = Depends(db_session)):
     q = select(PaymentOrder).order_by(desc(PaymentOrder.created_at))
+    if deleted and user.role != "SUPER_ADMIN":
+        raise HTTPException(403, "Only the Super Admin can view deleted orders.")
+    q = q.where(PaymentOrder.deleted_at.is_not(None) if deleted else PaymentOrder.deleted_at.is_(None))
     if user.role == "AGENT":
         q = q.where(PaymentOrder.agent_id == user.id)
     elif user.role == "ADMIN":
@@ -969,7 +1066,8 @@ def list_orders(from_date: Optional[str] = None, to_date: Optional[str] = None,
             q = q.where(PaymentOrder.created_at >= datetime.fromisoformat(from_date).replace(hour=0, minute=0, second=0))
         if to_date:
             q = q.where(PaymentOrder.created_at < datetime.fromisoformat(to_date).replace(hour=0, minute=0, second=0) + timedelta(days=1))
-    except ValueError:
+        q = apply_pakistan_date_time_filter(q, PaymentOrder.created_at, created_date, created_time)
+    except (ValueError, TypeError):
         raise HTTPException(400, "Invalid date filter.")
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
     page_size = max(1, min(page_size, 100))
@@ -985,8 +1083,8 @@ def list_orders(from_date: Optional[str] = None, to_date: Optional[str] = None,
 def create_order(data: CreateOrderIn, request: Request, user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN", "AGENT")), db: Session = Depends(db_session)):
     amount = money(data.amount)
     method = data.method.upper()
-    if method not in ("ONLINE", "COD"):
-        raise HTTPException(400, "Unsupported payment method.")
+    if method != "ONLINE":
+        raise HTTPException(400, "Only online payment requests are supported. Cash on delivery is not used by CentralPay.")
     agent_id = user.id if user.role == "AGENT" else data.agent_id
     if agent_id:
         agent = db.get(User, agent_id)
@@ -1013,7 +1111,7 @@ def create_order(data: CreateOrderIn, request: Request, user: User = Depends(req
                          payment_id=f"PAY-{secrets.token_hex(5).upper()}", token=secrets.token_urlsafe(32),
                          website_id=data.website_id, agent_id=agent_id, customer_name=data.customer_name,
                          amount=amount, currency=currency, pkr_rate_snapshot=pkr_rate,
-                         method=method, status="COD_PLACED" if method == "COD" else "AWAITING_PAYMENT",
+                         method=method, status="AWAITING_PAYMENT",
                          receiving_snapshot=json.dumps(snapshot), created_at=now,
                          # Timer begins only when the customer confirms their mobile.
                          # Until then the order is an unstarted checkout session.
@@ -1110,6 +1208,39 @@ def verify_late_order(order_pk: int, data: ReviewIn, request: Request, user: Use
     return order_payload(order)
 
 
+@app.delete("/api/orders/{order_pk}")
+def soft_delete_order(order_pk: int, request: Request, user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
+    order = db.get(PaymentOrder, order_pk)
+    if not order or order.deleted_at is not None:
+        raise HTTPException(404, "Active order not found.")
+    order.deleted_at = utcnow()
+    order.deleted_by = user.id
+    order.updated_at = utcnow()
+    ledger_entry = db.scalar(select(LedgerEntry).where(LedgerEntry.order_id == order.id))
+    if ledger_entry:
+        ledger_entry.archived = True
+    add_log(db, user, "ORDER_MOVED_TO_RECYCLE_BIN", "ORDER", order.order_id, request,
+            {"note": "Order archived; linked ledger and audit records retained."})
+    db.commit()
+    return {"ok": True, "message": "Order moved to Recycle Bin. Financial ledger records were retained."}
+
+
+@app.post("/api/orders/{order_pk}/restore")
+def restore_order(order_pk: int, request: Request, user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
+    order = db.get(PaymentOrder, order_pk)
+    if not order or order.deleted_at is None:
+        raise HTTPException(404, "Deleted order not found.")
+    order.deleted_at = None
+    order.deleted_by = None
+    order.updated_at = utcnow()
+    ledger_entry = db.scalar(select(LedgerEntry).where(LedgerEntry.order_id == order.id))
+    if ledger_entry:
+        ledger_entry.archived = False
+    add_log(db, user, "ORDER_RESTORED_FROM_RECYCLE_BIN", "ORDER", order.order_id, request)
+    db.commit()
+    return {"ok": True, "message": "Order restored."}
+
+
 @app.get("/api/public/payment/{token}")
 def public_payment(token: str, db: Session = Depends(db_session)):
     order = db.scalar(select(PaymentOrder).where(PaymentOrder.token == token))
@@ -1119,7 +1250,7 @@ def public_payment(token: str, db: Session = Depends(db_session)):
     snapshot = json.loads(order.receiving_snapshot or "{}")
     # Preserve compatibility with earlier payment links that contain a legacy snapshot.
     available_methods = [{"provider_type": a.provider_type,
-                          "label": PAYMENT_PROVIDERS.get(a.provider_type, a.provider_type),
+                          "label": a.provider_name or PAYMENT_PROVIDERS.get(a.provider_type, a.provider_type),
                           "account_title": a.account_title}
                          for a in active_default_accounts(db, order.currency)]
     return {"order_id": order.order_id, "payment_id": order.payment_id, "amount": str(order.amount),
@@ -1171,8 +1302,10 @@ def public_select_method(token: str, data: SelectPaymentChannelIn, db: Session =
     if not order.customer_mobile:
         raise HTTPException(400, "Enter your mobile number before selecting a payment method.")
     provider_type = data.provider_type.strip().upper()
-    if provider_type not in PAYMENT_PROVIDERS:
+    if not provider_type or len(provider_type) > 40:
         raise HTTPException(400, "Unsupported payment method.")
+    # Custom bank / wallet names are stored as CUSTOM_<SLUG> provider types.
+    # Accept them only when an enabled default receiving account actually exists.
     account = db.scalar(select(PaymentAccount).where(
         PaymentAccount.provider_type == provider_type,
         PaymentAccount.enabled.is_(True), PaymentAccount.is_default.is_(True),
@@ -1256,13 +1389,11 @@ def list_payment_accounts(user: User = Depends(require_roles("SUPER_ADMIN", "ADM
 @app.post("/api/payment-accounts")
 def create_payment_account(data: PaymentAccountIn, request: Request,
                            user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
-    provider_type = data.provider_type.strip().upper()
-    if provider_type not in PAYMENT_PROVIDERS:
-        raise HTTPException(400, "Choose a supported payment method.")
+    provider_type = normalize_provider_type(data.provider_type, data.provider_name)
     if len(data.currency.strip()) != 3 or not data.currency.strip().isalpha():
         raise HTTPException(400, "Enter a valid three-letter account currency.")
     qr = validate_qr_data(data.qr_data_url)
-    account = PaymentAccount(provider_type=provider_type, account_title=data.account_title.strip(),
+    account = PaymentAccount(provider_type=provider_type, account_title=data.provider_name.strip(),
         provider_name=data.provider_name.strip(), account_holder=data.account_holder.strip(),
         account_number=data.account_number.strip(), iban=data.iban.strip().upper(),
         branch_code=data.branch_code.strip(), mobile_number=data.mobile_number.strip(), currency=data.currency.upper().strip(),
@@ -1288,16 +1419,14 @@ def update_payment_account(account_id: int, data: PaymentAccountIn, request: Req
     account = db.get(PaymentAccount, account_id)
     if not account:
         raise HTTPException(404, "Receiving account not found.")
-    provider_type = data.provider_type.strip().upper()
-    if provider_type not in PAYMENT_PROVIDERS:
-        raise HTTPException(400, "Choose a supported payment method.")
+    provider_type = normalize_provider_type(data.provider_type, data.provider_name)
     if len(data.currency.strip()) != 3 or not data.currency.strip().isalpha():
         raise HTTPException(400, "Enter a valid three-letter account currency.")
     old_provider = account.provider_type
     old_currency = account.currency
     was_default = account.is_default
     account.provider_type = provider_type
-    account.account_title = data.account_title.strip()
+    account.account_title = data.provider_name.strip()
     account.provider_name = data.provider_name.strip()
     account.account_holder = data.account_holder.strip()
     account.account_number = data.account_number.strip()
@@ -1607,8 +1736,10 @@ def rotate_website_key(website_id: int, request: Request, user: User = Depends(r
 
 
 @app.get("/api/ledger")
-def get_ledger(admin_id: Optional[int] = None, user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN", "AGENT")), db: Session = Depends(db_session)):
-    q = select(LedgerEntry).order_by(desc(LedgerEntry.created_at))
+def get_ledger(admin_id: Optional[int] = None, archived: bool = False, user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN", "AGENT")), db: Session = Depends(db_session)):
+    if archived and user.role != "SUPER_ADMIN":
+        raise HTTPException(403, "Only the Super Admin can view archived ledger entries.")
+    q = select(LedgerEntry).where(LedgerEntry.archived.is_(archived)).order_by(desc(LedgerEntry.created_at))
     if user.role == "AGENT":
         q = q.where(LedgerEntry.agent_id == user.id)
     elif user.role == "ADMIN":
@@ -1624,7 +1755,8 @@ def get_ledger(admin_id: Optional[int] = None, user: User = Depends(require_role
     for entry in rows:
         order = db.get(PaymentOrder, entry.order_id)
         agent = db.get(User, entry.agent_id)
-        result.append({"id": entry.id, "agent_id": entry.agent_id, "agent_name": agent.display_name if agent else "",
+        result.append({"id": entry.id, "order_pk": order.id if order else None, "archived": entry.archived,
+                       "agent_id": entry.agent_id, "agent_name": agent.display_name if agent else "",
                        "order_id": order.order_id if order else "", "amount": str(entry.amount),
                        "currency": order.currency if order else "PKR",
                        "amount_pkr": str((entry.amount * Decimal(str(order.pkr_rate_snapshot or 1))).quantize(Decimal("0.01"))) if order else str(entry.amount),
@@ -1635,19 +1767,21 @@ def get_ledger(admin_id: Optional[int] = None, user: User = Depends(require_role
 @app.get("/api/activity")
 def get_activity(scope: str = "24h", page: int = 1, page_size: int = 10,
                  from_date: Optional[str] = None, to_date: Optional[str] = None,
+                 created_date: Optional[str] = None, created_time: Optional[str] = None, archived: bool = False,
                  user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN")), db: Session = Depends(db_session)):
-    q = select(ActivityLog).order_by(desc(ActivityLog.created_at))
+    q = select(ActivityLog).where(ActivityLog.archived.is_(archived)).order_by(desc(ActivityLog.created_at))
     if user.role == "ADMIN":
         agent_ids = select(Website.agent_id).where(Website.admin_id == user.id, Website.agent_id.is_not(None))
         q = q.where(or_(ActivityLog.user_id == user.id, ActivityLog.user_id.in_(agent_ids)))
-    if scope != "all" and not from_date and not to_date:
+    if scope != "all" and not from_date and not to_date and not created_date:
         q = q.where(ActivityLog.created_at >= utcnow() - timedelta(hours=24))
     try:
         if from_date:
             q = q.where(ActivityLog.created_at >= datetime.fromisoformat(from_date).replace(hour=0, minute=0, second=0))
         if to_date:
             q = q.where(ActivityLog.created_at < datetime.fromisoformat(to_date).replace(hour=0, minute=0, second=0) + timedelta(days=1))
-    except ValueError:
+        q = apply_pakistan_date_time_filter(q, ActivityLog.created_at, created_date, created_time)
+    except (ValueError, TypeError):
         raise HTTPException(400, "Invalid date filter.")
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
     page_size = max(1, min(page_size, 100)); page = max(1, page)
@@ -1656,6 +1790,144 @@ def get_activity(scope: str = "24h", page: int = 1, page_size: int = 10,
              "entity_id": a.entity_id, "ip_address": a.ip_address, "details": a.details,
              "created_at": a.created_at.isoformat() + "Z"} for a in rows],
             "total": total, "page": page, "page_size": page_size, "pages": max(1, (total+page_size-1)//page_size), "scope": scope}
+
+
+class ArchiveActivityIn(BaseModel):
+    created_date: Optional[str] = None
+    created_time: Optional[str] = None
+    older: bool = True
+
+
+@app.post("/api/activity/archive")
+def archive_activity(data: ArchiveActivityIn, request: Request,
+                     user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN")), db: Session = Depends(db_session)):
+    q = select(ActivityLog).where(ActivityLog.archived.is_(False))
+    if user.role == "ADMIN":
+        agent_ids = select(Website.agent_id).where(Website.admin_id == user.id, Website.agent_id.is_not(None))
+        q = q.where(or_(ActivityLog.user_id == user.id, ActivityLog.user_id.in_(agent_ids)))
+    if not data.older and not data.created_date:
+        q = q.where(ActivityLog.created_at >= utcnow() - timedelta(hours=24))
+    q = apply_pakistan_date_time_filter(q, ActivityLog.created_at, data.created_date, data.created_time)
+    rows = list(db.scalars(q).all())
+    for row in rows:
+        row.archived = True
+    # Keep an audit record of the archive action, but store it in the archive too
+    # so the active log view can genuinely return to zero.
+    db.add(ActivityLog(user_id=user.id, actor_login=user.login_id,
+                       action="ACTIVITY_LOGS_ARCHIVED", entity_type="ACTIVITY_LOG", entity_id="bulk",
+                       ip_address=(request.client.host if request and request.client else ""),
+                       details=json.dumps({"archived_count": len(rows)}), archived=True))
+    db.commit()
+    return {"ok": True, "archived_count": len(rows), "message": "Activity logs moved to archive. They were not permanently deleted."}
+
+
+
+def _csv_safe(value) -> str:
+    raw = "" if value is None else str(value)
+    if raw.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + raw
+    return raw
+
+
+def _csv_response(filename: str, headers: list[str], rows: list[list]):
+    buff = io.StringIO(newline="")
+    writer = csv.writer(buff)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([_csv_safe(v) for v in row])
+    return Response(content="\ufeff" + buff.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/export/orders.csv")
+def export_orders(created_date: Optional[str] = None, created_time: Optional[str] = None,
+                  search: Optional[str] = None, status: Optional[str] = None,
+                  method: Optional[str] = None, transaction_only: bool = False, review_queue: bool = False,
+                  deleted: bool = False, admin_id: Optional[int] = None,
+                  user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN", "AGENT")), db: Session = Depends(db_session)):
+    if deleted and user.role != "SUPER_ADMIN":
+        raise HTTPException(403, "Only the Super Admin can export deleted orders.")
+    q = select(PaymentOrder).where(PaymentOrder.deleted_at.is_not(None) if deleted else PaymentOrder.deleted_at.is_(None)).order_by(desc(PaymentOrder.created_at))
+    if user.role == "AGENT":
+        q = q.where(PaymentOrder.agent_id == user.id)
+    elif user.role == "ADMIN":
+        assigned = select(Website.id).where(Website.admin_id == user.id)
+        q = q.where(PaymentOrder.website_id.in_(assigned))
+    elif user.role == "SUPER_ADMIN" and admin_id:
+        assigned = select(Website.id).where(Website.admin_id == admin_id)
+        q = q.where(PaymentOrder.website_id.in_(assigned))
+    if review_queue:
+        q = q.where(PaymentOrder.status.in_(["PENDING_VERIFICATION", "UNDER_REVIEW"]))
+    if status:
+        q = q.where(PaymentOrder.status == status.upper())
+    if method:
+        q = q.where(PaymentOrder.method == method.upper())
+    if transaction_only:
+        q = q.where(or_(PaymentOrder.transaction_reference.is_not(None), PaymentOrder.status.in_(["VERIFIED", "REJECTED", "UNDER_REVIEW"])))
+    if search:
+        term = f"%{search.strip()}%"
+        q = q.where(or_(PaymentOrder.order_id.ilike(term), PaymentOrder.payment_id.ilike(term),
+                        PaymentOrder.customer_name.ilike(term), PaymentOrder.customer_mobile.ilike(term),
+                        PaymentOrder.transaction_reference.ilike(term)))
+    try:
+        q = apply_pakistan_date_time_filter(q, PaymentOrder.created_at, created_date, created_time)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Invalid date or time filter.")
+    orders = list(db.scalars(q).all())
+    rows = [[o.order_id, o.payment_id, o.customer_name, o.customer_mobile, str(o.amount), o.currency,
+             o.method, o.status, o.transaction_reference or "", o.created_at.isoformat(sep=" "), o.updated_at.isoformat(sep=" "), o.deleted_at.isoformat(sep=" ") if o.deleted_at else ""] for o in orders]
+    return _csv_response("centralpay_orders.csv", ["Order ID", "Payment ID", "Customer", "Mobile", "Amount", "Currency", "Method", "Status", "Transaction Reference", "Created At", "Updated At", "Deleted At"], rows)
+
+
+@app.get("/api/export/ledger.csv")
+def export_ledger(admin_id: Optional[int] = None, created_date: Optional[str] = None,
+                 created_time: Optional[str] = None, search: Optional[str] = None, archived: bool = False,
+                 user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN", "AGENT")), db: Session = Depends(db_session)):
+    if archived and user.role != "SUPER_ADMIN":
+        raise HTTPException(403, "Only the Super Admin can export archived ledger entries.")
+    q = select(LedgerEntry).where(LedgerEntry.archived.is_(archived)).order_by(desc(LedgerEntry.created_at))
+    if user.role == "AGENT":
+        q = q.where(LedgerEntry.agent_id == user.id)
+    elif user.role == "ADMIN":
+        assigned_sites = select(Website.id).where(Website.admin_id == user.id)
+        assigned_orders = select(PaymentOrder.id).where(PaymentOrder.website_id.in_(assigned_sites))
+        q = q.where(LedgerEntry.order_id.in_(assigned_orders))
+    elif user.role == "SUPER_ADMIN" and admin_id:
+        assigned_sites = select(Website.id).where(Website.admin_id == admin_id)
+        assigned_orders = select(PaymentOrder.id).where(PaymentOrder.website_id.in_(assigned_sites))
+        q = q.where(LedgerEntry.order_id.in_(assigned_orders))
+    try:
+        q = apply_pakistan_date_time_filter(q, LedgerEntry.created_at, created_date, created_time)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Invalid date or time filter.")
+    entries = list(db.scalars(q).all())
+    rows = []
+    term = f"%{search.strip()}%" if search and search.strip() else None
+    for entry in entries:
+        order = db.get(PaymentOrder, entry.order_id)
+        agent = db.get(User, entry.agent_id)
+        if term and not any(term.strip("% ").lower() in str(value or "").lower() for value in [agent.display_name if agent else "", order.order_id if order else "", entry.reason]):
+            continue
+        rows.append([entry.id, agent.display_name if agent else "", order.order_id if order else "", str(entry.amount), order.currency if order else "PKR", entry.entry_type, entry.reason, entry.created_at.isoformat(sep=" ")])
+    return _csv_response("centralpay_agent_ledger.csv", ["Entry ID", "Agent", "Order ID", "Amount", "Currency", "Type", "Reason", "Created At", "Archived"], [row + ["Yes" if archived else "No"] for row in rows])
+
+
+@app.get("/api/export/activity.csv")
+def export_activity(archived: bool = False, created_date: Optional[str] = None, created_time: Optional[str] = None,
+                    older: bool = True, user: User = Depends(require_roles("SUPER_ADMIN", "ADMIN")), db: Session = Depends(db_session)):
+    q = select(ActivityLog).where(ActivityLog.archived.is_(archived)).order_by(desc(ActivityLog.created_at))
+    if user.role == "ADMIN":
+        agent_ids = select(Website.agent_id).where(Website.admin_id == user.id, Website.agent_id.is_not(None))
+        q = q.where(or_(ActivityLog.user_id == user.id, ActivityLog.user_id.in_(agent_ids)))
+    if not older and not created_date:
+        q = q.where(ActivityLog.created_at >= utcnow() - timedelta(hours=24))
+    try:
+        q = apply_pakistan_date_time_filter(q, ActivityLog.created_at, created_date, created_time)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Invalid date or time filter.")
+    rows = list(db.scalars(q).all())
+    data = [[x.actor_login, x.action, x.entity_type, x.entity_id, x.ip_address, x.details, x.created_at.isoformat(sep=" ")] for x in rows]
+    return _csv_response("centralpay_activity_logs.csv", ["Actor", "Action", "Entity Type", "Entity ID", "IP Address", "Details", "Created At"], data)
 
 
 def device_from_token(db: Session, raw_token: str) -> AndroidDevice:
@@ -1796,6 +2068,143 @@ def receive_device_event(data: DeviceEventIn, request: Request,
         raise HTTPException(409, "Duplicate event or transaction notification.")
     return {"ok": True, "event_id": event.id, "match_status": event.match_status,
             "message": "Notification received as unverified evidence. It cannot verify or credit an order by itself."}
+
+
+@app.post("/api/device/scan-records/batch")
+def receive_device_scan_batch(data: SmsScanBatchIn, request: Request,
+                              x_centralpay_device_token: str = Header(default=""),
+                              db: Session = Depends(db_session)):
+    """Store scan outcomes from approved sender IDs; never accept raw SMS content."""
+    device = device_from_token(db, x_centralpay_device_token)
+    allowed_rows = list(db.scalars(select(AllowedSmsSender).where(AllowedSmsSender.enabled.is_(True))).all())
+    allowed_map = {x.sender_id.lower(): x for x in allowed_rows}
+    accepted = parsed = duplicates = ignored = 0
+    for item in data.records:
+        sender = item.sender_id.strip()
+        allowed = allowed_map.get(sender.lower())
+        if not allowed:
+            ignored += 1
+            continue
+        status = item.parse_status.strip().upper()
+        if status not in {"PARSED", "NO_REFERENCE", "NO_AMOUNT", "IGNORED_NOT_CREDIT", "NEEDS_DIRECTION_CHECK"}:
+            status = "PARSE_ERROR"
+        fingerprint = item.message_fingerprint.strip().lower()
+        if not all(ch in "0123456789abcdef" for ch in fingerprint):
+            ignored += 1
+            continue
+        existing = db.scalar(select(SmsScanRecord).where(SmsScanRecord.message_fingerprint == fingerprint))
+        if existing:
+            duplicates += 1
+            continue
+        event = None
+        reference = (item.transaction_reference or "").strip()
+        amount = None
+        if status in {"PARSED", "NEEDS_DIRECTION_CHECK"}:
+            if not reference or len(normalize_transaction_reference(reference)) < 4 or item.amount is None:
+                status = "PARSE_ERROR"
+            else:
+                try:
+                    amount = money(item.amount)
+                except HTTPException:
+                    status = "PARSE_ERROR"
+                    amount = None
+        event_time = None
+        if item.message_timestamp:
+            try:
+                event_time = datetime.fromisoformat(item.message_timestamp.replace("Z", "+00:00")).astimezone(timezone.utc).replace(tzinfo=None)
+            except Exception:
+                event_time = None
+        if status == "PARSED" and amount is not None:
+            event_fingerprint = hashlib.sha256((fingerprint + "|CENTRALPAY_TRANSACTION_EVENT").encode()).hexdigest()
+            normalized = normalize_transaction_reference(reference)
+            event = db.scalar(select(SmsDetectedEvent).where(SmsDetectedEvent.message_fingerprint == event_fingerprint))
+            if not event:
+                # A previous notification-based sync may already have stored this same reference.
+                event = db.scalar(select(SmsDetectedEvent).where(
+                    SmsDetectedEvent.normalized_reference == normalized,
+                    SmsDetectedEvent.amount == amount,
+                    SmsDetectedEvent.provider_type == allowed.provider_type))
+            if not event:
+                event = SmsDetectedEvent(device_id=device.id, sender_id=sender, provider_type=allowed.provider_type,
+                    transaction_reference=reference, normalized_reference=normalized, amount=amount,
+                    currency=item.currency.upper(), message_timestamp=event_time,
+                    message_fingerprint=event_fingerprint, source_package=item.source_package,
+                    match_status="UNMATCHED")
+                db.add(event)
+                db.flush()
+                match_sms_event_candidate(db, event)
+            parsed += 1
+        scan = SmsScanRecord(device_id=device.id, sender_id=sender, provider_type=allowed.provider_type,
+            message_timestamp=event_time, message_fingerprint=fingerprint, parse_status=status,
+            transaction_reference=reference or None,
+            amount=amount, currency=item.currency.upper(),
+            source_type=item.source_type.upper(), source_package=item.source_package,
+            detected_event_id=event.id if event else None)
+        db.add(scan)
+        accepted += 1
+    device.last_seen_at = utcnow()
+    device.last_ip = request.client.host if request.client else ""
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "One or more SMS records were already synchronized. Please sync again.")
+    return {"ok": True, "accepted": accepted, "parsed": parsed, "duplicates": duplicates,
+            "ignored": ignored, "message": "Only sender, timestamp, scan result and parsed transaction fields were synchronized. SMS text is not stored."}
+
+
+@app.get("/api/sms-scan-records")
+def list_sms_scan_records(page: int = 1, page_size: int = 50, provider_type: Optional[str] = None,
+                          sender_id: Optional[str] = None, search: Optional[str] = None,
+                          parse_status: Optional[str] = None,
+                          user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
+    page = max(1, page); page_size = max(1, min(page_size, 100))
+    q = select(SmsScanRecord).order_by(desc(SmsScanRecord.message_timestamp), desc(SmsScanRecord.id))
+    if provider_type:
+        q = q.where(SmsScanRecord.provider_type == provider_type.upper())
+    if sender_id:
+        q = q.where(SmsScanRecord.sender_id == sender_id)
+    if parse_status:
+        q = q.where(SmsScanRecord.parse_status == parse_status.upper())
+    if search:
+        term = f"%{search.strip()}%"
+        q = q.where(or_(SmsScanRecord.sender_id.ilike(term), SmsScanRecord.transaction_reference.ilike(term)))
+    total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
+    rows = list(db.scalars(q.offset((page - 1) * page_size).limit(page_size)).all())
+    items = []
+    for row in rows:
+        device = db.get(AndroidDevice, row.device_id)
+        event = db.get(SmsDetectedEvent, row.detected_event_id) if row.detected_event_id else None
+        order = db.get(PaymentOrder, event.matched_order_id) if event and event.matched_order_id else None
+        items.append({"id": row.id, "device": device.device_name if device else "Unknown",
+            "sender_id": row.sender_id, "provider_type": row.provider_type,
+            "message_timestamp": row.message_timestamp.isoformat() + "Z" if row.message_timestamp else None,
+            "received_at": row.received_at.isoformat() + "Z", "parse_status": row.parse_status,
+            "transaction_reference": row.transaction_reference, "amount": str(row.amount) if row.amount is not None else None,
+            "currency": row.currency, "source_type": row.source_type,
+            "match_status": event.match_status if event else None,
+            "matched_order_id": order.order_id if order else None})
+    counts = {status: (db.scalar(select(func.count()).select_from(SmsScanRecord).where(
+                    SmsScanRecord.parse_status == status)) or 0)
+              for status in ("PARSED", "NEEDS_DIRECTION_CHECK", "NO_REFERENCE", "NO_AMOUNT", "IGNORED_NOT_CREDIT", "PARSE_ERROR")}
+    return {"items": items, "total": total, "page": page, "page_size": page_size,
+            "pages": max(1, (total + page_size - 1) // page_size), "counts": counts}
+
+
+@app.get("/api/export/sms-scan-records.csv")
+def export_sms_scan_records(provider_type: Optional[str] = None, sender_id: Optional[str] = None,
+                            user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
+    q = select(SmsScanRecord).order_by(desc(SmsScanRecord.message_timestamp))
+    if provider_type:
+        q = q.where(SmsScanRecord.provider_type == provider_type.upper())
+    if sender_id:
+        q = q.where(SmsScanRecord.sender_id == sender_id)
+    rows = list(db.scalars(q).all())
+    data = [[x.message_timestamp.isoformat(sep=" ") if x.message_timestamp else "", x.provider_type,
+             x.sender_id, x.transaction_reference or "", str(x.amount) if x.amount is not None else "",
+             x.currency, x.parse_status, x.source_type] for x in rows]
+    return _csv_response("centralpay_sms_transaction_ids.csv",
+        ["Message Time", "Provider", "Sender ID", "Transaction ID", "Amount", "Currency", "Scan Result", "Source"], data)
 
 
 @app.get("/api/sms-senders")

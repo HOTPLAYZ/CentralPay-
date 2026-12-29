@@ -1,0 +1,33 @@
+CENTRALPAY 0.7.0 — SMS INBOX UPDATE
+
+Is update mein mobile registry ko simple kiya gaya hai aur purane Notification Access model ko explicit SMS inbox permission flow se replace kiya gaya hai.
+
+PORTAL PAR
+1. Super Admin se login karo.
+2. Mobile Registry kholo.
+3. JazzCash / Easypaisa ka exact SMS sender ID ya shortcode add karo aur provider select karo.
+4. Connect phone par click karke one-time code copy karo.
+5. Transaction IDs page par approved sender messages ke scan results nazar aayenge. Provider, sender ID aur transaction ID se filter kar sakte ho; CSV export bhi hai.
+
+ANDROID APP PAR
+1. Android Studio mein CentralPay_Android_Companion folder open karo.
+2. Gradle sync ke baad Build > Build APKs karo.
+3. APK apne Android phone par install karo.
+4. CentralPay server URL, phone name aur pairing code enter karke 1. Connect phone dabao.
+5. 2. Allow SMS access dabao aur Android jo permissions grant kare unhein allow karo.
+6. 3. Sync inbox now dabao. Ye existing inbox mein se sirf approved sender IDs ke messages scan karega.
+
+PERMISSION KI IMPORTANT BAAT
+READ_SMS milne par purana inbox manually scan ho sakta hai. RECEIVE_SMS bhi mil jaye to naye SMS automatically capture ho sakte hain. Android ke version, installer aur device policy ki wajah se OS ye restricted permissions deny bhi kar sakta hai. Agar READ_SMS deny ho to inbox scan nahi chalega. Is restriction ko bypass karne ki koshish nahi ki gayi. Google Play par SMS permission ke liye default SMS/Assistant handler ya approved exception ki policy apply hoti hai.
+
+PRIVACY
+Full SMS text server par upload nahi hota. Phone par hi parse hota hai. Server par sender ID, time, scan result, one-way fingerprint aur milne par transaction ID/amount save hota hai. Unrelated SMS aur OTPs send nahi hote.
+
+PAYMENT SAFETY
+SMS ya parsed transaction ID payment proof nahi hai. App order ko paid nahi karti aur agent balance credit nahi karti. Actual receiving account mein credit confirm karna zaroori hai.
+
+DEPLOY
+Pehle existing database ka backup lo. Existing project files replace/update karo, lekin .env, .fernet_key, database aur Render persistent disk settings ko touch mat karo. Render redeploy ke baad existing service test karo.
+
+NOTE
+Is package mein Android Studio source project hai, compiled APK nahi. Is environment mein Android SDK/build-tools nahi hain, is liye APK compile ya phone par test nahi kiya gaya.
