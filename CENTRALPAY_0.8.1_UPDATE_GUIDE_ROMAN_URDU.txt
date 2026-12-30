@@ -1,0 +1,1 @@
+See the main CENTRALPAY_0.8.1_UPDATE_GUIDE_ROMAN_URDU.txt in the update bundle root for full local and Android installation instructions.

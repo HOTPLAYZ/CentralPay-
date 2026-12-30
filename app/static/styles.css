@@ -109,3 +109,9 @@
  .profile-trigger{width:36px;height:36px;display:grid;place-items:center}
  .profile-trigger .avatar{width:29px;height:29px}
 }
+/* CentralPay 0.8.1: readable SMS matching outcomes */
+.badge.matched_candidate{color:var(--green);background:var(--green-bg)}
+.badge.reference_match_review,.badge.possible_match,.badge.multiple_matches{color:#906013;background:var(--amber-bg)}
+.badge.details_different,.badge.customer_different{color:var(--red);background:var(--red-bg)}
+.badge.no_match,.badge.no_reference,.badge.no_amount,.badge.ignored_not_credit,.badge.parse_error{color:#687083;background:#eff1f5}
+.badge.parsed{color:var(--green);background:var(--green-bg)}

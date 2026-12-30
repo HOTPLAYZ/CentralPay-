@@ -289,7 +289,9 @@ class SmsDetectedEvent(Base):
     message_timestamp: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     message_fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     source_package: Mapped[str] = mapped_column(String(180), default="")
-    match_status: Mapped[str] = mapped_column(String(30), default="UNMATCHED", index=True)
+    counterparty_mobile: Mapped[Optional[str]] = mapped_column(String(24), nullable=True, index=True)
+    match_status: Mapped[str] = mapped_column(String(40), default="NO_MATCH", index=True)
+    match_reason: Mapped[str] = mapped_column(String(255), default="")
     matched_order_id: Mapped[Optional[int]] = mapped_column(ForeignKey("payment_orders.id"), nullable=True, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -308,6 +310,7 @@ class SmsScanRecord(Base):
     message_fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     parse_status: Mapped[str] = mapped_column(String(32), index=True)
     transaction_reference: Mapped[Optional[str]] = mapped_column(String(120), nullable=True, index=True)
+    counterparty_mobile: Mapped[Optional[str]] = mapped_column(String(24), nullable=True, index=True)
     amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2), nullable=True)
     currency: Mapped[str] = mapped_column(String(3), default="PKR")
     source_type: Mapped[str] = mapped_column(String(24), default="INBOX")
@@ -370,6 +373,14 @@ with engine.begin() as _conn:
         _conn.execute(text("ALTER TABLE websites ADD COLUMN api_key_enc TEXT"))
     if "pkr_rate_snapshot" not in _columns:
         _conn.execute(text("ALTER TABLE payment_orders ADD COLUMN pkr_rate_snapshot NUMERIC(16, 6) NOT NULL DEFAULT 1.000000"))
+    _sms_event_columns = {c["name"] for c in sa_inspect(engine).get_columns("sms_detected_events")}
+    if "counterparty_mobile" not in _sms_event_columns:
+        _conn.execute(text("ALTER TABLE sms_detected_events ADD COLUMN counterparty_mobile VARCHAR(24)"))
+    if "match_reason" not in _sms_event_columns:
+        _conn.execute(text("ALTER TABLE sms_detected_events ADD COLUMN match_reason VARCHAR(255) NOT NULL DEFAULT ''"))
+    _sms_scan_columns = {c["name"] for c in sa_inspect(engine).get_columns("sms_scan_records")}
+    if "counterparty_mobile" not in _sms_scan_columns:
+        _conn.execute(text("ALTER TABLE sms_scan_records ADD COLUMN counterparty_mobile VARCHAR(24)"))
     _account_columns = {c["name"] for c in sa_inspect(engine).get_columns("payment_accounts")}
     if "currency" not in _account_columns:
         _conn.execute(text("ALTER TABLE payment_accounts ADD COLUMN currency VARCHAR(3) NOT NULL DEFAULT 'PKR'"))
@@ -401,26 +412,97 @@ def add_agent_credit_once(db: Session, order: PaymentOrder, reason: str):
                                entry_type="CREDIT", reason=reason))
 
 
+def normalize_pk_mobile(value: Optional[str]) -> str:
+    digits = "".join(ch for ch in (value or "") if ch.isdigit())
+    if len(digits) == 12 and digits.startswith("92"):
+        digits = "0" + digits[2:]
+    if len(digits) == 11 and digits.startswith("03"):
+        return digits
+    return ""
+
+
 def match_sms_event_candidate(db: Session, event: SmsDetectedEvent):
-    """SMS is evidence only: it creates a candidate, never a verified payment."""
+    """Link an incoming-side SMS to a likely order, but never verify/credit it.
+
+    Some cross-wallet transfers expose different IDs to sender and receiver. In that
+    case we only create a candidate using receiving provider, amount, currency, time,
+    and (when the SMS provides it) the payer mobile. Ambiguous candidates stay for review.
+    """
+    event.matched_order_id = None
+    event.match_reason = "No pending order matched the receiving transaction details."
+    event.match_status = "NO_MATCH"
+    event_mobile = normalize_pk_mobile(event.counterparty_mobile)
+
+    # First preference: exact customer-submitted reference, but provider, amount,
+    # currency and customer identity must still be consistent.
     claim = db.scalar(select(TransactionReferenceClaim).where(
         TransactionReferenceClaim.normalized_reference == event.normalized_reference))
-    if not claim:
-        event.match_status = "UNMATCHED"
-        event.matched_order_id = None
-        return
-    order = db.get(PaymentOrder, claim.order_id)
-    if not order:
-        event.match_status = "UNMATCHED"
-        event.matched_order_id = None
-        return
-    event.matched_order_id = order.id
-    if (Decimal(str(event.amount)) == Decimal(str(order.amount))
-            and event.currency.upper() == order.currency.upper()
-            and (not order.payment_channel or event.provider_type.upper() == order.payment_channel.upper())):
-        event.match_status = "MATCH_CANDIDATE"
+    if claim:
+        order = db.get(PaymentOrder, claim.order_id)
+        # In cross-wallet transfers the customer's sender-side reference can be
+        # different from the receiving wallet's SMS reference. A provider mismatch
+        # therefore falls through to the multi-factor candidate matcher below.
+        if order and order.payment_channel and event.provider_type.upper() == order.payment_channel.upper():
+            if (Decimal(str(event.amount)) != Decimal(str(order.amount))
+                    or event.currency.upper() != order.currency.upper()):
+                event.matched_order_id = order.id
+                event.match_status = "DETAILS_DIFFERENT"
+                event.match_reason = "Reference and receiving provider found, but amount or currency differs."
+                return
+            event.matched_order_id = order.id
+            order_mobile = normalize_pk_mobile(order.customer_mobile)
+            if event_mobile and order_mobile and event_mobile != order_mobile:
+                event.match_status = "CUSTOMER_DIFFERENT"
+                event.match_reason = "Transaction ID, amount and provider matched, but payer mobile differs."
+            elif event_mobile and order_mobile and event_mobile == order_mobile:
+                event.match_status = "MATCHED_CANDIDATE"
+                event.match_reason = "Reference, receiving provider, amount, currency and customer mobile match. Confirm actual account credit before approval."
+            else:
+                event.match_status = "REFERENCE_MATCH_REVIEW"
+                event.match_reason = "Reference, receiving provider and amount match; customer mobile was not confirmed by the SMS."
+            return
+
+    # Cross-wallet fallback: sender-side and receiver-side transaction IDs may differ.
+    # Only compare active payment windows on the receiving provider and amount.
+    event_time = event.message_timestamp or event.received_at or utcnow()
+    q = select(PaymentOrder).where(
+        PaymentOrder.deleted_at.is_(None),
+        PaymentOrder.status.in_(["AWAITING_PAYMENT", "PENDING_VERIFICATION", "UNDER_REVIEW"]),
+        PaymentOrder.payment_channel == event.provider_type.upper(),
+        PaymentOrder.amount == event.amount,
+        PaymentOrder.currency == event.currency.upper(),
+        PaymentOrder.payment_started_at.is_not(None),
+        PaymentOrder.payment_started_at <= event_time + timedelta(minutes=3),
+        PaymentOrder.expires_at >= event_time - timedelta(minutes=5),
+    )
+    base_candidates = list(db.scalars(q.limit(30)).all())
+    candidates = base_candidates
+    if event_mobile:
+        candidates = [o for o in base_candidates if normalize_pk_mobile(o.customer_mobile) == event_mobile]
+        if not candidates and len(base_candidates) == 1:
+            event.matched_order_id = base_candidates[0].id
+            event.match_status = "CUSTOMER_DIFFERENT"
+            event.match_reason = "Receiving provider, amount, currency and time fit one order, but the SMS payer mobile differs from the order customer mobile. Do not approve without resolving identity."
+            return
+        if not candidates and len(base_candidates) > 1:
+            event.match_status = "MULTIPLE_MATCHES"
+            event.match_reason = "Several orders fit provider, amount and time, but none has the payer mobile shown in the SMS. Review manually."
+            return
+    if len(candidates) == 1:
+        order = candidates[0]
+        event.matched_order_id = order.id
+        if event_mobile:
+            event.match_status = "MATCHED_CANDIDATE"
+            event.match_reason = "Cross-wallet candidate: receiving provider, amount, currency, time and customer mobile match; IDs may differ. Confirm actual account credit before approval."
+        else:
+            event.match_status = "POSSIBLE_MATCH"
+            event.match_reason = "Receiving provider, amount, currency and time identify one possible order, but SMS did not confirm customer mobile. Review manually."
+    elif len(candidates) > 1:
+        event.match_status = "MULTIPLE_MATCHES"
+        event.match_reason = "More than one order fits the receiving details. Customer identity or order reference needs manual review."
     else:
-        event.match_status = "MISMATCH"
+        event.match_status = "NO_MATCH"
+        event.match_reason = "No unique order matched. Check provider, amount, customer mobile and payment time."
 
 
 def encrypt_text(value: str) -> str:
@@ -529,10 +611,17 @@ with SessionLocal() as seed_db:
                 seed_db.flush()
             except IntegrityError:
                 seed_db.rollback()
+    # Re-label old SMS event candidates with the 0.8.1 matching rules.
+    # This does not modify order status or ledger balances.
+    legacy_sms_events = seed_db.scalars(select(SmsDetectedEvent).where(
+        SmsDetectedEvent.match_status.in_(["UNMATCHED", "MISMATCH", "MATCH_CANDIDATE"])
+    ).limit(5000)).all()
+    for legacy_event in legacy_sms_events:
+        match_sms_event_candidate(seed_db, legacy_event)
     seed_db.commit()
 
 
-app = FastAPI(title="CentralPay Management Platform", version="0.6.0")
+app = FastAPI(title="CentralPay Management Platform", version="0.8.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
@@ -646,6 +735,7 @@ class DeviceEventIn(BaseModel):
     message_timestamp: Optional[str] = None
     message_fingerprint: str = Field(min_length=32, max_length=64)
     source_package: str = Field(default="", max_length=180)
+    counterparty_mobile: Optional[str] = Field(default=None, max_length=24)
 
 
 class SmsScanRecordIn(BaseModel):
@@ -654,6 +744,7 @@ class SmsScanRecordIn(BaseModel):
     message_fingerprint: str = Field(min_length=32, max_length=64)
     message_timestamp: Optional[str] = None
     transaction_reference: Optional[str] = Field(default=None, max_length=120)
+    counterparty_mobile: Optional[str] = Field(default=None, max_length=24)
     amount: Optional[Decimal] = None
     currency: str = Field(default="PKR", min_length=3, max_length=3)
     source_type: str = Field(default="INBOX", max_length=24)
@@ -1361,11 +1452,17 @@ def public_submit(token: str, data: SubmitPaymentIn, db: Session = Depends(db_se
         db.rollback()
         raise HTTPException(409, "Transaction ID already used. Please check the reference and submit your own transaction ID.")
     # If the phone companion already saw a matching notification, surface it as a candidate.
+    # Re-evaluate recent receiving-side SMS events too: cross-wallet sender and
+    # receiver receipts can carry different transaction IDs.
     candidate_events = db.scalars(select(SmsDetectedEvent).where(
-        SmsDetectedEvent.normalized_reference == normalized_reference,
-        SmsDetectedEvent.match_status == "UNMATCHED")).all()
+        SmsDetectedEvent.provider_type == (order.payment_channel or ""),
+        SmsDetectedEvent.amount == order.amount,
+        SmsDetectedEvent.currency == order.currency,
+        SmsDetectedEvent.received_at >= (order.payment_started_at or utcnow()) - timedelta(minutes=20)
+    ).order_by(desc(SmsDetectedEvent.received_at)).limit(100)).all()
     for event in candidate_events:
-        match_sms_event_candidate(db, event)
+        if event.match_status in ("NO_MATCH", "MULTIPLE_MATCHES", "POSSIBLE_MATCH", "REFERENCE_MATCH_REVIEW"):
+            match_sms_event_candidate(db, event)
     db.commit()
     return {"ok": True, "status": order.status, "message": "Payment details submitted. Awaiting verification."}
 
@@ -2053,7 +2150,8 @@ def receive_device_event(data: DeviceEventIn, request: Request,
     event = SmsDetectedEvent(device_id=device.id, sender_id=sender, provider_type=allowed.provider_type,
             transaction_reference=reference, normalized_reference=normalized, amount=amount,
             currency=currency, message_timestamp=event_time, message_fingerprint=data.message_fingerprint,
-            source_package=data.source_package, match_status="UNMATCHED")
+            source_package=data.source_package, counterparty_mobile=normalize_pk_mobile(data.counterparty_mobile) or None,
+            match_status="NO_MATCH")
     db.add(event)
     device.last_seen_at = utcnow(); device.last_ip = request.client.host if request.client else ""
     try:
@@ -2119,7 +2217,7 @@ def receive_device_scan_batch(data: SmsScanBatchIn, request: Request,
             normalized = normalize_transaction_reference(reference)
             event = db.scalar(select(SmsDetectedEvent).where(SmsDetectedEvent.message_fingerprint == event_fingerprint))
             if not event:
-                # A previous notification-based sync may already have stored this same reference.
+                # A previous live notification / inbox pass may already have recorded this event.
                 event = db.scalar(select(SmsDetectedEvent).where(
                     SmsDetectedEvent.normalized_reference == normalized,
                     SmsDetectedEvent.amount == amount,
@@ -2129,14 +2227,19 @@ def receive_device_scan_batch(data: SmsScanBatchIn, request: Request,
                     transaction_reference=reference, normalized_reference=normalized, amount=amount,
                     currency=item.currency.upper(), message_timestamp=event_time,
                     message_fingerprint=event_fingerprint, source_package=item.source_package,
-                    match_status="UNMATCHED")
+                    counterparty_mobile=normalize_pk_mobile(item.counterparty_mobile) or None,
+                    match_status="NO_MATCH")
                 db.add(event)
                 db.flush()
-                match_sms_event_candidate(db, event)
+            else:
+                if not event.counterparty_mobile and item.counterparty_mobile:
+                    event.counterparty_mobile = normalize_pk_mobile(item.counterparty_mobile) or None
+            match_sms_event_candidate(db, event)
             parsed += 1
         scan = SmsScanRecord(device_id=device.id, sender_id=sender, provider_type=allowed.provider_type,
             message_timestamp=event_time, message_fingerprint=fingerprint, parse_status=status,
             transaction_reference=reference or None,
+            counterparty_mobile=normalize_pk_mobile(item.counterparty_mobile) or None,
             amount=amount, currency=item.currency.upper(),
             source_type=item.source_type.upper(), source_package=item.source_package,
             detected_event_id=event.id if event else None)
@@ -2156,7 +2259,7 @@ def receive_device_scan_batch(data: SmsScanBatchIn, request: Request,
 @app.get("/api/sms-scan-records")
 def list_sms_scan_records(page: int = 1, page_size: int = 50, provider_type: Optional[str] = None,
                           sender_id: Optional[str] = None, search: Optional[str] = None,
-                          parse_status: Optional[str] = None,
+                          parse_status: Optional[str] = None, match_status: Optional[str] = None,
                           user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
     page = max(1, page); page_size = max(1, min(page_size, 100))
     q = select(SmsScanRecord).order_by(desc(SmsScanRecord.message_timestamp), desc(SmsScanRecord.id))
@@ -2166,9 +2269,13 @@ def list_sms_scan_records(page: int = 1, page_size: int = 50, provider_type: Opt
         q = q.where(SmsScanRecord.sender_id == sender_id)
     if parse_status:
         q = q.where(SmsScanRecord.parse_status == parse_status.upper())
+    if match_status:
+        matching_ids = select(SmsDetectedEvent.id).where(SmsDetectedEvent.match_status == match_status.upper())
+        q = q.where(SmsScanRecord.detected_event_id.in_(matching_ids))
     if search:
         term = f"%{search.strip()}%"
-        q = q.where(or_(SmsScanRecord.sender_id.ilike(term), SmsScanRecord.transaction_reference.ilike(term)))
+        q = q.where(or_(SmsScanRecord.sender_id.ilike(term), SmsScanRecord.transaction_reference.ilike(term),
+                        SmsScanRecord.counterparty_mobile.ilike(term)))
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
     rows = list(db.scalars(q.offset((page - 1) * page_size).limit(page_size)).all())
     items = []
@@ -2180,31 +2287,48 @@ def list_sms_scan_records(page: int = 1, page_size: int = 50, provider_type: Opt
             "sender_id": row.sender_id, "provider_type": row.provider_type,
             "message_timestamp": row.message_timestamp.isoformat() + "Z" if row.message_timestamp else None,
             "received_at": row.received_at.isoformat() + "Z", "parse_status": row.parse_status,
-            "transaction_reference": row.transaction_reference, "amount": str(row.amount) if row.amount is not None else None,
+            "transaction_reference": row.transaction_reference, "counterparty_mobile": row.counterparty_mobile,
+            "amount": str(row.amount) if row.amount is not None else None,
             "currency": row.currency, "source_type": row.source_type,
             "match_status": event.match_status if event else None,
+            "match_reason": event.match_reason if event else "",
             "matched_order_id": order.order_id if order else None})
     counts = {status: (db.scalar(select(func.count()).select_from(SmsScanRecord).where(
                     SmsScanRecord.parse_status == status)) or 0)
               for status in ("PARSED", "NEEDS_DIRECTION_CHECK", "NO_REFERENCE", "NO_AMOUNT", "IGNORED_NOT_CREDIT", "PARSE_ERROR")}
+    match_counts = {status: (db.scalar(select(func.count()).select_from(SmsDetectedEvent).where(
+                        SmsDetectedEvent.match_status == status)) or 0)
+                    for status in ("MATCHED_CANDIDATE", "REFERENCE_MATCH_REVIEW", "POSSIBLE_MATCH", "MULTIPLE_MATCHES",
+                                   "DETAILS_DIFFERENT", "CUSTOMER_DIFFERENT", "NO_MATCH")}
     return {"items": items, "total": total, "page": page, "page_size": page_size,
-            "pages": max(1, (total + page_size - 1) // page_size), "counts": counts}
+            "pages": max(1, (total + page_size - 1) // page_size), "counts": counts, "match_counts": match_counts}
 
 
 @app.get("/api/export/sms-scan-records.csv")
 def export_sms_scan_records(provider_type: Optional[str] = None, sender_id: Optional[str] = None,
+                            match_status: Optional[str] = None,
                             user: User = Depends(require_roles("SUPER_ADMIN")), db: Session = Depends(db_session)):
     q = select(SmsScanRecord).order_by(desc(SmsScanRecord.message_timestamp))
     if provider_type:
         q = q.where(SmsScanRecord.provider_type == provider_type.upper())
     if sender_id:
         q = q.where(SmsScanRecord.sender_id == sender_id)
+    if match_status:
+        matching_ids = select(SmsDetectedEvent.id).where(SmsDetectedEvent.match_status == match_status.upper())
+        q = q.where(SmsScanRecord.detected_event_id.in_(matching_ids))
     rows = list(db.scalars(q).all())
-    data = [[x.message_timestamp.isoformat(sep=" ") if x.message_timestamp else "", x.provider_type,
-             x.sender_id, x.transaction_reference or "", str(x.amount) if x.amount is not None else "",
-             x.currency, x.parse_status, x.source_type] for x in rows]
+    data = []
+    for x in rows:
+        event = db.get(SmsDetectedEvent, x.detected_event_id) if x.detected_event_id else None
+        order = db.get(PaymentOrder, event.matched_order_id) if event and event.matched_order_id else None
+        data.append([x.message_timestamp.isoformat(sep=" ") if x.message_timestamp else "", x.provider_type,
+            x.sender_id, x.transaction_reference or "", x.counterparty_mobile or "",
+            str(x.amount) if x.amount is not None else "", x.currency, x.parse_status,
+            event.match_status if event else "NO_MATCH", order.order_id if order else "", x.source_type,
+            event.match_reason if event else ""])
     return _csv_response("centralpay_sms_transaction_ids.csv",
-        ["Message Time", "Provider", "Sender ID", "Transaction ID", "Amount", "Currency", "Scan Result", "Source"], data)
+        ["Message Time", "Receiving Provider", "SMS Sender ID", "Receiving-side Transaction ID", "Payer Mobile (when labelled in SMS)",
+         "Amount", "Currency", "SMS Scan", "Order Match", "Matched Order", "Source", "Match Reason"], data)
 
 
 @app.get("/api/sms-senders")
@@ -2250,10 +2374,12 @@ def transaction_matching_data(page: int = 1, page_size: int = 20,
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
     rows = list(db.scalars(q.offset((page-1)*page_size).limit(page_size)).all())
     emergency_rows = list(db.scalars(select(EmergencyTransaction).order_by(desc(EmergencyTransaction.confirmed_at)).limit(50)).all())
+    status_values = ("MATCHED_CANDIDATE", "REFERENCE_MATCH_REVIEW", "POSSIBLE_MATCH", "MULTIPLE_MATCHES", "DETAILS_DIFFERENT", "CUSTOMER_DIFFERENT", "NO_MATCH")
     counts = {status: db.scalar(select(func.count()).select_from(SmsDetectedEvent).where(SmsDetectedEvent.match_status == status)) or 0
-              for status in ("MATCH_CANDIDATE", "UNMATCHED", "MISMATCH")}
+              for status in status_values}
     return {"items": [{"id": e.id, "device": (db.get(AndroidDevice, e.device_id).device_name if db.get(AndroidDevice, e.device_id) else "Unknown"),
              "sender_id": e.sender_id, "provider_type": e.provider_type, "transaction_reference": e.transaction_reference,
+             "counterparty_mobile": e.counterparty_mobile, "match_reason": e.match_reason,
              "amount": str(e.amount), "currency": e.currency, "message_timestamp": e.message_timestamp.isoformat()+"Z" if e.message_timestamp else None,
              "source_package": e.source_package, "match_status": e.match_status,
              "matched_order_id": (db.get(PaymentOrder, e.matched_order_id).order_id if e.matched_order_id and db.get(PaymentOrder, e.matched_order_id) else None),

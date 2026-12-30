@@ -1,5 +1,5 @@
 /* CentralPay PWA shell cache. API responses, sessions, uploads and payment data are never cached. */
-const CACHE_NAME = 'centralpay-shell-v0.7.0';
+const CACHE_NAME = 'centralpay-shell-v0.8.1';
 const SHELL = [
   '/',
   '/static/styles.css',
